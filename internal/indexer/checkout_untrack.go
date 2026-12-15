@@ -4,12 +4,14 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"os"
 	"path/filepath"
 	"strings"
 
 	"go.uber.org/zap"
 
 	"github.com/zzet/gortex/internal/graph/store_sqlite"
+	"github.com/zzet/gortex/internal/pathkey"
 	"github.com/zzet/gortex/internal/reconcile"
 )
 
@@ -85,54 +87,131 @@ type UntrackPreview struct {
 	Blockers []string
 }
 
-// resolveDestructivePrefix resolves only identities the caller named
+type destructiveTarget struct {
+	prefix   string
+	checkout *store_sqlite.Checkout
+}
+
+// resolveDestructiveTarget resolves only identities the caller named
 // explicitly. Unlike ResolvePrefix, it never interprets a bare, unknown token
 // relative to the daemon's working directory: doing that in a destructive
 // flow can turn a typo into a path inside an unrelated tracked repository.
 //
-// Exact live prefixes and exact durable graph prefixes are accepted. Filesystem
-// containment is accepted only for absolute paths, including paths whose
-// checkout is currently absent from the in-memory index but still has a
-// catalog identity.
-func (l *CheckoutLifecycle) resolveDestructivePrefix(ctx context.Context, pathOrPrefix string) (string, error) {
+// Registered checkouts — including automatic worktrees nested inside a primary
+// repository's `.worktrees/` directory — take precedence over ancestor corpus
+// containment. Strict descendants never climb up to an ancestor repository when
+// the target path is absent on disk, crosses a separate `.git` boundary, or is
+// resolved for explicit forget.
+func (l *CheckoutLifecycle) resolveDestructiveTarget(ctx context.Context, pathOrPrefix string, allowDescendant bool) (destructiveTarget, error) {
 	if l == nil || l.mi == nil || pathOrPrefix == "" {
-		return "", nil
+		return destructiveTarget{}, nil
 	}
 	if meta := l.mi.GetMetadata(pathOrPrefix); meta != nil {
-		return pathOrPrefix, nil
+		checkout, err := l.checkoutForPrefix(ctx, pathOrPrefix)
+		return destructiveTarget{prefix: pathOrPrefix, checkout: checkout}, err
 	}
 	if l.catalog != nil {
 		graph, ok, err := l.catalog.GetDedicatedGraph(ctx, GraphIDFor(pathOrPrefix))
 		if err != nil {
-			return "", err
+			return destructiveTarget{}, err
 		}
 		if ok && graph.RepoPrefix == pathOrPrefix {
-			return pathOrPrefix, nil
+			checkout, err := l.checkoutForPrefix(ctx, pathOrPrefix)
+			return destructiveTarget{prefix: pathOrPrefix, checkout: checkout}, err
 		}
 	}
 	if !filepath.IsAbs(pathOrPrefix) {
-		return "", nil
+		return destructiveTarget{}, nil
+	}
+	if l.catalog != nil {
+		checkout, found, err := l.checkoutForPath(ctx, pathOrPrefix)
+		if err != nil {
+			return destructiveTarget{}, err
+		}
+		if found {
+			if !matchesCheckoutRoot(pathOrPrefix, checkout.RootPath) && !descendantTargetAllowed(pathOrPrefix, checkout.RootPath, allowDescendant) {
+				return destructiveTarget{}, nil
+			}
+			prefix, err := l.ownedPrefixOfCheckout(ctx, checkout.CheckoutID)
+			if err != nil {
+				return destructiveTarget{}, err
+			}
+			co := checkout
+			return destructiveTarget{prefix: prefix, checkout: &co}, nil
+		}
 	}
 	if prefix := l.ResolvePrefix(pathOrPrefix); prefix != "" {
-		return prefix, nil
+		if meta := l.mi.GetMetadata(prefix); meta != nil && meta.RootPath != "" {
+			if !matchesCheckoutRoot(pathOrPrefix, meta.RootPath) && !descendantTargetAllowed(pathOrPrefix, meta.RootPath, allowDescendant) {
+				return destructiveTarget{}, nil
+			}
+		}
+		return destructiveTarget{prefix: prefix}, nil
 	}
-	if l.catalog == nil {
+	return destructiveTarget{}, nil
+}
+
+func (l *CheckoutLifecycle) ownedPrefixOfCheckout(ctx context.Context, checkoutID string) (string, error) {
+	if l.catalog == nil || checkoutID == "" {
 		return "", nil
 	}
-	checkout, found, err := l.checkoutForPath(ctx, pathOrPrefix)
+	owned, found, err := l.catalog.GetDedicatedGraphByOwner(ctx, checkoutID)
 	if err != nil || !found {
 		return "", err
 	}
-	graphs, err := l.catalog.ListDedicatedGraphs(ctx, checkout.FamilyID)
-	if err != nil {
-		return "", err
+	return owned.RepoPrefix, nil
+}
+
+func matchesCheckoutRoot(path, root string) bool {
+	if sameCheckoutRoot(path, root) {
+		return true
 	}
-	for _, graph := range graphs {
-		if graph.OwnerCheckoutID == checkout.CheckoutID && graph.RepoPrefix != "" {
-			return graph.RepoPrefix, nil
+	cleanRoot := filepath.Clean(root)
+	if absRoot, err := filepath.Abs(root); err == nil {
+		cleanRoot = absRoot
+	}
+	for _, spelling := range pathSpellings(path) {
+		if pathkey.EqualPaths(spelling, cleanRoot) {
+			return true
 		}
 	}
-	return "", nil
+	return pathkey.EqualPaths(pathkey.CanonicalPath(path), pathkey.CanonicalPath(cleanRoot))
+}
+
+func descendantTargetAllowed(path, root string, allowDescendant bool) bool {
+	if !allowDescendant {
+		return false
+	}
+	if _, err := os.Stat(path); err != nil {
+		return false
+	}
+	return !hasSeparateGitBoundary(path, root)
+}
+
+// hasSeparateGitBoundary reports whether path, strictly below root, sits at or
+// inside a directory holding its own `.git` marker rather than root's working tree.
+func hasSeparateGitBoundary(path, root string) bool {
+	cur := filepath.Clean(path)
+	if info, err := os.Stat(cur); err != nil {
+		return false
+	} else if !info.IsDir() {
+		cur = filepath.Dir(cur)
+	}
+	canonRoot := pathkey.CanonicalPath(root)
+	for {
+		canonCur := pathkey.CanonicalPath(cur)
+		if pathkey.EqualPaths(canonCur, canonRoot) || !pathkey.HasPathPrefix(canonCur, canonRoot) {
+			return false
+		}
+		if _, err := os.Lstat(filepath.Join(cur, ".git")); err == nil {
+			return true
+		}
+		parent := filepath.Dir(cur)
+		if parent == cur {
+			return false
+		}
+		cur = parent
+	}
 }
 
 // PreviewUntrack decides what untracking one path or prefix would do, and
@@ -150,44 +229,19 @@ func (l *CheckoutLifecycle) previewUntrack(ctx context.Context, pathOrPrefix str
 	if l == nil || l.mi == nil {
 		return UntrackPreview{}, errors.New("indexer: checkout lifecycle is not wired")
 	}
-	// After retirement there is no dedicated prefix to resolve. Recognize an
-	// exact automatic checkout root before resolving a containing repo; this
-	// read-only result must never turn into eviction of the parent corpus.
-	if !forget && l.catalog != nil && filepath.IsAbs(pathOrPrefix) {
-		checkouts, err := l.catalog.CheckoutsByRootPaths(ctx, pathSpellings(pathOrPrefix))
-		if err != nil {
-			return UntrackPreview{}, err
-		}
-		if len(checkouts) == 1 && automaticUntrackTarget(checkouts[0]) {
-			checkout := checkouts[0]
-			owned, found, err := l.catalog.GetDedicatedGraphByOwner(ctx, checkout.CheckoutID)
-			if err != nil {
-				return UntrackPreview{}, err
-			}
-			if !found || !owned.IsPrimaryBase {
-				return UntrackPreview{Prefix: owned.RepoPrefix, CheckoutID: checkout.CheckoutID,
-					Incarnation: checkout.Incarnation, FamilyID: checkout.FamilyID,
-					GraphID: owned.GraphID, Plan: UntrackPlanAlreadyAutomatic,
-					Accessible: checkout.State == store_sqlite.CheckoutStateReady}, nil
-			}
-		}
-	}
-	prefix, err := l.resolveDestructivePrefix(ctx, pathOrPrefix)
+	resolved, err := l.resolveDestructiveTarget(ctx, pathOrPrefix, !forget)
 	if err != nil {
 		return UntrackPreview{}, err
 	}
-	if prefix == "" {
+	if resolved.prefix == "" && resolved.checkout == nil {
 		return UntrackPreview{}, fmt.Errorf("%w: %s", ErrCheckoutNotTracked, pathOrPrefix)
 	}
-	out := UntrackPreview{Prefix: prefix, Plan: UntrackPlanEvict}
+	out := UntrackPreview{Prefix: resolved.prefix, Plan: UntrackPlanEvict}
 
-	checkout, err := l.checkoutForPrefix(ctx, prefix)
-	if err != nil {
-		return out, err
-	}
+	checkout := resolved.checkout
 	if checkout == nil {
-		if meta := l.mi.GetMetadata(prefix); meta != nil && l.ResolvePrefix(pathOrPrefix) == prefix {
-			out.uncatalogedOwner = prefixOwnerWitness{prefix: prefix, root: meta.RootPath, meta: meta}
+		if meta := l.mi.GetMetadata(resolved.prefix); meta != nil && l.ResolvePrefix(pathOrPrefix) == resolved.prefix {
+			out.uncatalogedOwner = prefixOwnerWitness{prefix: resolved.prefix, root: meta.RootPath, meta: meta}
 		}
 		return out, nil
 	}
@@ -211,6 +265,9 @@ func (l *CheckoutLifecycle) previewUntrack(ctx context.Context, pathOrPrefix str
 	if owned != nil {
 		out.GraphID = owned.GraphID
 		out.IsPrimary = owned.IsPrimaryBase
+		if out.Prefix == "" {
+			out.Prefix = owned.RepoPrefix
+		}
 	}
 
 	if out.IsPrimary {

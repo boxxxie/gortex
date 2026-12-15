@@ -1614,28 +1614,30 @@ func (l *CheckoutLifecycle) applyUntrack(
 		return out, fmt.Errorf("indexer: unsupported untrack plan %q", preview.Plan)
 	}
 
-	// Do not let the no-binding fallback bypass a still-owned cleanup lane.
-	// Prefix/owner reuse remains fenced through the enclosing saga journal
-	// and any demotion transition, not merely through graph-row deletion.
-	pending, finalizeErr := l.finalizeRepositoryCleanups(opCtx, preview.Prefix)
-	if finalizeErr != nil {
-		return out, finalizeErr
-	}
-	if pending {
-		out.Pending = true
-		return out, nil
-	}
-	if before != nil {
-		out.NodesRemoved, out.EdgesRemoved = before.NodeCount, before.EdgeCount
-	}
-	// The sagas evict through ReleaseGraph. A checkout that never had a
-	// graph binding still has to leave the corpus.
-	if l.mi.GetMetadata(preview.Prefix) != nil {
-		removedNodes, removedEdges, err := l.evictRepo(ctx, preview.Prefix)
-		out.NodesRemoved = removedNodes
-		out.EdgesRemoved = removedEdges
-		if err != nil {
-			return out, err
+	if preview.Prefix != "" {
+		// Do not let the no-binding fallback bypass a still-owned cleanup lane.
+		// Prefix/owner reuse remains fenced through the enclosing saga journal
+		// and any demotion transition, not merely through graph-row deletion.
+		pending, finalizeErr := l.finalizeRepositoryCleanups(opCtx, preview.Prefix)
+		if finalizeErr != nil {
+			return out, finalizeErr
+		}
+		if pending {
+			out.Pending = true
+			return out, nil
+		}
+		if before != nil {
+			out.NodesRemoved, out.EdgesRemoved = before.NodeCount, before.EdgeCount
+		}
+		// The sagas evict through ReleaseGraph. A checkout that never had a
+		// graph binding still has to leave the corpus.
+		if l.mi.GetMetadata(preview.Prefix) != nil {
+			removedNodes, removedEdges, err := l.evictRepo(ctx, preview.Prefix)
+			out.NodesRemoved = removedNodes
+			out.EdgesRemoved = removedEdges
+			if err != nil {
+				return out, err
+			}
 		}
 	}
 	return out, nil
