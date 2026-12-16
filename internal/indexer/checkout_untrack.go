@@ -123,30 +123,48 @@ func (l *CheckoutLifecycle) resolveDestructiveTarget(ctx context.Context, pathOr
 	if !filepath.IsAbs(pathOrPrefix) {
 		return destructiveTarget{}, nil
 	}
+	var (
+		catCheckout store_sqlite.Checkout
+		hasCat      bool
+	)
 	if l.catalog != nil {
-		checkout, found, err := l.checkoutForPath(ctx, pathOrPrefix)
+		var err error
+		catCheckout, hasCat, err = l.checkoutForPath(ctx, pathOrPrefix)
 		if err != nil {
 			return destructiveTarget{}, err
 		}
-		if found {
-			if !matchesCheckoutRoot(pathOrPrefix, checkout.RootPath) && !descendantTargetAllowed(pathOrPrefix, checkout.RootPath, allowDescendant) {
-				return destructiveTarget{}, nil
-			}
-			prefix, err := l.ownedPrefixOfCheckout(ctx, checkout.CheckoutID)
-			if err != nil {
-				return destructiveTarget{}, err
-			}
-			co := checkout
-			return destructiveTarget{prefix: prefix, checkout: &co}, nil
+	}
+	livePrefix := l.ResolvePrefix(pathOrPrefix)
+	liveRoot := ""
+	if livePrefix != "" {
+		if meta := l.mi.GetMetadata(livePrefix); meta != nil {
+			liveRoot = meta.RootPath
 		}
 	}
-	if prefix := l.ResolvePrefix(pathOrPrefix); prefix != "" {
-		if meta := l.mi.GetMetadata(prefix); meta != nil && meta.RootPath != "" {
-			if !matchesCheckoutRoot(pathOrPrefix, meta.RootPath) && !descendantTargetAllowed(pathOrPrefix, meta.RootPath, allowDescendant) {
-				return destructiveTarget{}, nil
-			}
+	// A deeper live uncataloged repository (for example, a nested repo whose
+	// catalog admission failed or a tracked non-git directory) must take
+	// precedence over an ancestor catalog checkout rather than being shadowed
+	// or misattributed to the parent.
+	useLive := livePrefix != "" && (!hasCat || (liveRoot != "" &&
+		pathkey.CanonicalHasPathPrefix(liveRoot, catCheckout.RootPath) &&
+		!matchesCheckoutRoot(liveRoot, catCheckout.RootPath)))
+	if useLive {
+		if liveRoot != "" && !matchesCheckoutRoot(pathOrPrefix, liveRoot) && !descendantTargetAllowed(pathOrPrefix, liveRoot, allowDescendant) {
+			return destructiveTarget{}, nil
 		}
-		return destructiveTarget{prefix: prefix}, nil
+		checkout, err := l.checkoutForPrefix(ctx, livePrefix)
+		return destructiveTarget{prefix: livePrefix, checkout: checkout}, err
+	}
+	if hasCat {
+		if !matchesCheckoutRoot(pathOrPrefix, catCheckout.RootPath) && !descendantTargetAllowed(pathOrPrefix, catCheckout.RootPath, allowDescendant) {
+			return destructiveTarget{}, nil
+		}
+		prefix, err := l.ownedPrefixOfCheckout(ctx, catCheckout.CheckoutID)
+		if err != nil {
+			return destructiveTarget{}, err
+		}
+		co := catCheckout
+		return destructiveTarget{prefix: prefix, checkout: &co}, nil
 	}
 	return destructiveTarget{}, nil
 }
@@ -163,6 +181,9 @@ func (l *CheckoutLifecycle) ownedPrefixOfCheckout(ctx context.Context, checkoutI
 }
 
 func matchesCheckoutRoot(path, root string) bool {
+	if path == "" || root == "" {
+		return false
+	}
 	if sameCheckoutRoot(path, root) {
 		return true
 	}
@@ -182,33 +203,37 @@ func descendantTargetAllowed(path, root string, allowDescendant bool) bool {
 	if !allowDescendant {
 		return false
 	}
-	if _, err := os.Stat(path); err != nil {
+	info, err := os.Stat(path)
+	if err != nil {
 		return false
 	}
-	return !hasSeparateGitBoundary(path, root)
-}
-
-// hasSeparateGitBoundary reports whether path, strictly below root, sits at or
-// inside a directory holding its own `.git` marker rather than root's working tree.
-func hasSeparateGitBoundary(path, root string) bool {
-	cur := filepath.Clean(path)
-	if info, err := os.Stat(cur); err != nil {
-		return false
-	} else if !info.IsDir() {
-		cur = filepath.Dir(cur)
+	canonCur := pathkey.CanonicalPath(path)
+	if !info.IsDir() {
+		canonCur = filepath.Dir(canonCur)
 	}
 	canonRoot := pathkey.CanonicalPath(root)
-	for {
-		canonCur := pathkey.CanonicalPath(cur)
-		if pathkey.EqualPaths(canonCur, canonRoot) || !pathkey.HasPathPrefix(canonCur, canonRoot) {
+	if !pathkey.HasPathPrefix(canonCur, canonRoot) {
+		return false
+	}
+	return !hasSeparateGitBoundary(canonCur, canonRoot)
+}
+
+// hasSeparateGitBoundary reports whether canonical dir canonCur, at or below
+// canonRoot, crosses a directory holding its own `.git` marker before reaching canonRoot.
+func hasSeparateGitBoundary(canonCur, canonRoot string) bool {
+	for cur := canonCur; ; {
+		if pathkey.EqualPaths(cur, canonRoot) {
 			return false
 		}
-		if _, err := os.Lstat(filepath.Join(cur, ".git")); err == nil {
+		if !pathkey.HasPathPrefix(cur, canonRoot) {
+			return true
+		}
+		if _, err := os.Lstat(filepath.Join(cur, ".git")); err == nil || !errors.Is(err, os.ErrNotExist) {
 			return true
 		}
 		parent := filepath.Dir(cur)
 		if parent == cur {
-			return false
+			return true
 		}
 		cur = parent
 	}

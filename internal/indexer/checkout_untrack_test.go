@@ -12,6 +12,7 @@ import (
 
 	"github.com/zzet/gortex/internal/config"
 	"github.com/zzet/gortex/internal/graph/store_sqlite"
+	"github.com/zzet/gortex/internal/pathkey"
 )
 
 // TestPreviewUntrackRejectsUnknownRelativeSelectorFromTrackedRoot reproduces
@@ -191,11 +192,11 @@ func TestPreviewForgetTargetsNestedAutomaticWorktreeWithoutRetiringPrimary(t *te
 	require.NoError(t, err)
 	byRoot := map[string]store_sqlite.Checkout{}
 	for _, co := range checkouts {
-		byRoot[filepath.Clean(co.RootPath)] = co
+		byRoot[pathkey.IdentityKey(pathkey.CanonicalPath(co.RootPath))] = co
 	}
-	readyCO, ok := byRoot[filepath.Clean(nestedReady)]
+	readyCO, ok := byRoot[pathkey.IdentityKey(pathkey.CanonicalPath(nestedReady))]
 	require.True(t, ok, "nested-ready checkout must be registered")
-	removedCO, ok := byRoot[filepath.Clean(nestedRemoved)]
+	removedCO, ok := byRoot[pathkey.IdentityKey(pathkey.CanonicalPath(nestedRemoved))]
 	require.True(t, ok, "nested-removed checkout must be registered")
 	f.activateAndWait(readyCO.CheckoutID)
 	f.activateAndWait(removedCO.CheckoutID)
@@ -239,6 +240,24 @@ func TestPreviewForgetTargetsNestedAutomaticWorktreeWithoutRetiringPrimary(t *te
 	_, err = f.lc.PreviewUntrack(ctx, nestedRemoved)
 	require.ErrorIs(t, err, ErrCheckoutNotTracked)
 
+	// Hold an unrelated pending repository cleanup state to verify forgetting
+	// an automatic checkout (`preview.Prefix == ""`) does not match every
+	// pending cleanup via empty-prefix wildcard finalization.
+	runtime, err := f.lc.repositoryCleanupRuntime()
+	require.NoError(t, err)
+	runtime.mu.Lock()
+	runtime.states["unrelated-graph"] = &repositoryCleanupState{
+		graphID:     "unrelated-graph",
+		identity:    store_sqlite.RepositoryCleanupIdentity{GraphID: "unrelated-graph", RepoPrefix: "unrelated"},
+		attemptDone: make(chan struct{}),
+	}
+	runtime.mu.Unlock()
+	t.Cleanup(func() {
+		runtime.mu.Lock()
+		delete(runtime.states, "unrelated-graph")
+		runtime.mu.Unlock()
+	})
+
 	// PreviewForget + ApplyUntrack on a still-accessible automatic worktree
 	// also forgets only that worktree.
 	forgetReady, err := f.lc.PreviewForget(ctx, nestedReady)
@@ -252,6 +271,7 @@ func TestPreviewForgetTargetsNestedAutomaticWorktreeWithoutRetiringPrimary(t *te
 	require.NoError(t, err)
 	assert.Equal(t, UntrackPlanForget, resReady.Plan)
 	assert.Equal(t, readyCO.CheckoutID, resReady.CheckoutID)
+	assert.False(t, resReady.Pending, "unrelated held cleanup must not block automatic checkout forget")
 
 	_, stillReady, err := f.catalog.GetCheckout(ctx, readyCO.CheckoutID)
 	require.NoError(t, err)
@@ -300,7 +320,18 @@ func TestPreviewUntrackAndForgetRespectGitBoundaries(t *testing.T) {
 
 	main := f.gitRepo("boundary-main")
 	nestedGit := filepath.Join(main, "vendored-theme")
+	nestedSub := filepath.Join(nestedGit, "sub", "deep")
+	nestedFile := filepath.Join(nestedSub, "leaf.go")
 	require.NoError(t, os.MkdirAll(filepath.Join(nestedGit, ".git"), 0o755))
+	require.NoError(t, os.MkdirAll(nestedSub, 0o755))
+	require.NoError(t, os.WriteFile(nestedFile, []byte("package deep\n"), 0o644))
+
+	// A `.git` file (submodule / unregistered worktree marker) must also block climbing.
+	gitfileRepo := filepath.Join(main, "submodule-repo")
+	gitfileSub := filepath.Join(gitfileRepo, "pkg")
+	require.NoError(t, os.MkdirAll(gitfileSub, 0o755))
+	require.NoError(t, os.WriteFile(filepath.Join(gitfileRepo, ".git"), []byte("gitdir: ../.git/modules/sub\n"), 0o644))
+
 	subDir := filepath.Join(main, "pkg", "sub")
 	require.NoError(t, os.MkdirAll(subDir, 0o755))
 
@@ -308,10 +339,29 @@ func TestPreviewUntrackAndForgetRespectGitBoundaries(t *testing.T) {
 	require.NoError(t, err)
 	require.NoError(t, tracked.CatalogErr)
 
-	_, err = f.lc.PreviewUntrack(ctx, nestedGit)
-	require.ErrorIs(t, err, ErrCheckoutNotTracked)
-	_, err = f.lc.PreviewForget(ctx, nestedGit)
-	require.ErrorIs(t, err, ErrCheckoutNotTracked)
+	for _, blocked := range []string{nestedGit, nestedSub, nestedFile, gitfileRepo, gitfileSub} {
+		_, err = f.lc.PreviewUntrack(ctx, blocked)
+		require.Errorf(t, err, "PreviewUntrack(%s) must reject separate git boundary", blocked)
+		require.ErrorIs(t, err, ErrCheckoutNotTracked)
+		_, err = f.lc.PreviewForget(ctx, blocked)
+		require.Errorf(t, err, "PreviewForget(%s) must reject separate git boundary", blocked)
+		require.ErrorIs(t, err, ErrCheckoutNotTracked)
+	}
+
+	// Symlinks escaping main or pointing into nested `.git` repos must fail closed.
+	outside := t.TempDir()
+	extLink := filepath.Join(main, "ext-link")
+	nestedDirLink := filepath.Join(main, "nested-dir-link")
+	nestedFileLink := filepath.Join(main, "nested-file-link.go")
+	if os.Symlink(outside, extLink) == nil &&
+		os.Symlink(nestedSub, nestedDirLink) == nil &&
+		os.Symlink(nestedFile, nestedFileLink) == nil {
+		for _, link := range []string{extLink, nestedDirLink, nestedFileLink} {
+			_, err = f.lc.PreviewUntrack(ctx, link)
+			require.Errorf(t, err, "PreviewUntrack(%s) must reject symlink across boundary", link)
+			require.ErrorIs(t, err, ErrCheckoutNotTracked)
+		}
+	}
 
 	// Existing ordinary subdirectories still resolve for untrack (e.g. `gortex untrack .`),
 	// while explicit forget requires naming the checkout root or prefix directly.
@@ -320,4 +370,65 @@ func TestPreviewUntrackAndForgetRespectGitBoundaries(t *testing.T) {
 	assert.Equal(t, tracked.CheckoutID, untrackSub.CheckoutID)
 	_, err = f.lc.PreviewForget(ctx, subDir)
 	require.ErrorIs(t, err, ErrCheckoutNotTracked)
+
+	assert.False(t, matchesCheckoutRoot("", ""))
+	assert.False(t, matchesCheckoutRoot(main, ""))
+}
+
+func TestPreviewTargetsDeeperUncatalogedLiveRepoOverCatalogedAncestor(t *testing.T) {
+	f := newLifecycleFixture(t)
+	defer f.close()
+	ctx := t.Context()
+
+	main := f.gitRepo("parent-cat")
+	trackedMain, err := f.lc.Register(ctx, config.RepoEntry{Path: main, Name: "parent-cat"}, TrackSourceCLI)
+	require.NoError(t, err)
+	require.NoError(t, trackedMain.CatalogErr)
+
+	// Plain non-git directory inside main tracked directly in MultiIndexer
+	// without a catalog checkout row.
+	liveNested := filepath.Join(main, "notes-live")
+	require.NoError(t, os.MkdirAll(liveNested, 0o755))
+	writeFile(t, filepath.Join(liveNested, "main.go"), "package notes\n")
+	_, err = f.mi.TrackRepo(config.RepoEntry{Path: liveNested, Name: "notes-live"})
+	require.NoError(t, err)
+
+	untrackPreview, err := f.lc.PreviewUntrack(ctx, liveNested)
+	require.NoError(t, err)
+	assert.Equal(t, UntrackPlanEvict, untrackPreview.Plan)
+	assert.Equal(t, "notes-live", untrackPreview.Prefix)
+	assert.Empty(t, untrackPreview.CheckoutID)
+
+	forgetPreview, err := f.lc.PreviewForget(ctx, liveNested)
+	require.NoError(t, err)
+	assert.Equal(t, UntrackPlanEvict, forgetPreview.Plan)
+	assert.Equal(t, "notes-live", forgetPreview.Prefix)
+	assert.Empty(t, forgetPreview.CheckoutID)
+}
+
+func TestPreviewUntrackUnmountedSymlinkAliasResolvesCatalogCheckout(t *testing.T) {
+	f := newLifecycleFixture(t)
+	defer f.close()
+	ctx := t.Context()
+
+	realRoot := f.gitRepo("real-alias-repo")
+	linkDir := t.TempDir()
+	aliasRoot := filepath.Join(linkDir, "repo-link")
+	if err := os.Symlink(realRoot, aliasRoot); err != nil {
+		t.Skipf("symlink not supported: %v", err)
+	}
+
+	tracked, err := f.lc.Register(ctx, config.RepoEntry{Path: aliasRoot, Name: "alias-repo"}, TrackSourceCLI)
+	require.NoError(t, err)
+	require.NoError(t, tracked.CatalogErr)
+
+	// Remove the symlink so checkoutForPath("/.../repo-link") misses the
+	// canonical Git RootPath while MultiIndexer still holds aliasRoot.
+	require.NoError(t, os.Remove(aliasRoot))
+
+	preview, err := f.lc.PreviewUntrack(ctx, aliasRoot)
+	require.NoError(t, err)
+	assert.Equal(t, UntrackPlanPrimaryClosure, preview.Plan)
+	assert.Equal(t, tracked.CheckoutID, preview.CheckoutID)
+	assert.Equal(t, "alias-repo", preview.Prefix)
 }
